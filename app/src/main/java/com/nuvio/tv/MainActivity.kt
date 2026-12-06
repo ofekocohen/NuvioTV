@@ -150,6 +150,7 @@ import com.nuvio.tv.ui.components.TrackingAddonConsentDialog
 import com.nuvio.tv.core.deeplink.DeepLinkParser
 import com.nuvio.tv.core.player.PlayerWindowBackdrop
 import com.nuvio.tv.core.party.PartyRepository
+import com.nuvio.tv.core.remote.TvRemoteController
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.core.sync.ProfileSyncService
 import com.nuvio.tv.core.sync.StartupSyncService
@@ -339,6 +340,9 @@ open class MainActivity : ComponentActivity() {
 
     @Inject
     lateinit var partyRepository: PartyRepository
+
+    @Inject
+    lateinit var tvRemoteControllerHost: TvRemoteController
 
     /*
      * Held in the activity, not in the player screen: the rewatch question has to survive navigation,
@@ -813,6 +817,24 @@ open class MainActivity : ComponentActivity() {
 
                     val shouldShowProfileSelection =
                         !hasSelectedProfileThisSession && (profiles.size > 1 || activeProfileHasPin)
+                    val pendingRemoteProfile by tvRemoteControllerHost.pendingProfileSelection.collectAsState()
+
+                    LaunchedEffect(shouldShowProfileSelection) {
+                        tvRemoteControllerHost.setProfileSelectionActive(shouldShowProfileSelection)
+                    }
+
+                    LaunchedEffect(pendingRemoteProfile) {
+                        val targetProfileId = pendingRemoteProfile ?: return@LaunchedEffect
+                        tvRemoteControllerHost.consumePendingProfileSelection(targetProfileId)
+                        if (profileManager.activeProfileId.value != targetProfileId) {
+                            profileManager.setActiveProfile(targetProfileId)
+                        }
+                        hasSelectedProfileThisSession = true
+                        splashTriggered = false
+                        if (authManager.authState.value is AuthState.FullAccount) {
+                            startupSyncService.requestSyncNow()
+                        }
+                    }
 
                     if (shouldShowProfileSelection) {
                         startupDestination = if (splashTriggered) StartupDestination.Loading else StartupDestination.ProfileSelection
@@ -934,6 +956,7 @@ open class MainActivity : ComponentActivity() {
                         navController.currentBackStackEntryFlow.collect { entry ->
                             val route = entry.destination.route
                             if (route == previousRoute) return@collect
+                            tvRemoteControllerHost.onNavigationRouteChanged(route)
                             val leftPlayer = previousRoute == Screen.Player.route
                             val returnedHome = previousRoute != null && route == Screen.Home.route
                             if (leftPlayer || returnedHome) {
@@ -1050,6 +1073,71 @@ open class MainActivity : ComponentActivity() {
                                 )
                             )
                         }
+                    }
+
+                    val pendingRemoteCast by tvRemoteControllerHost.pendingCastRequest.collectAsState()
+                    LaunchedEffect(navController, layoutChosen, pendingRemoteCast) {
+                        val cast = pendingRemoteCast ?: return@LaunchedEffect
+                        if (!layoutChosen) return@LaunchedEffect
+                        tvRemoteControllerHost.consumeCastRequest(cast)
+                        val currentRoute = navController.currentDestination?.route
+                        if (currentRoute == Screen.Player.route || currentRoute == Screen.Stream.route) {
+                            navController.popBackStack()
+                        }
+                        val directStreamUrl = cast.resolvedDirectStreamUrl
+                        val targetRoute = if (directStreamUrl != null) {
+                            Screen.Player.createRoute(
+                                streamUrl = directStreamUrl,
+                                title = cast.title,
+                                streamName = cast.streamName,
+                                headers = cast.headers,
+                                contentId = cast.contentId,
+                                contentType = cast.contentType,
+                                contentName = cast.title,
+                                poster = cast.poster,
+                                backdrop = cast.backdrop,
+                                logo = cast.logo,
+                                videoId = cast.videoId,
+                                season = cast.season,
+                                episode = cast.episode,
+                                episodeTitle = cast.episodeTitle,
+                                bingeGroup = cast.bingeGroup,
+                                autoPlayNav = false,
+                                returnToDetailOnBack = cast.contentType.equals("series", ignoreCase = true),
+                                returnToHomeOnBack = true,
+                                filename = cast.filename,
+                                videoHash = cast.videoHash,
+                                videoSize = cast.videoSize,
+                                startFromBeginning = cast.startFromBeginning,
+                                addonName = cast.addonName,
+                                addonLogo = cast.addonLogo,
+                                streamDescription = cast.streamDescription,
+                                infoHash = cast.infoHash,
+                                fileIdx = cast.fileIdx,
+                                sources = cast.sources,
+                                contentLanguage = cast.contentLanguage,
+                                streamType = cast.streamType,
+                                clearKeys = cast.clearKeys
+                            )
+                        } else {
+                            Screen.Stream.createRoute(
+                                videoId = cast.videoId,
+                                contentType = cast.contentType,
+                                title = cast.title,
+                                poster = cast.poster,
+                                backdrop = cast.backdrop,
+                                logo = cast.logo,
+                                season = cast.season,
+                                episode = cast.episode,
+                                episodeName = cast.episodeTitle,
+                                contentId = cast.contentId,
+                                contentName = cast.title,
+                                returnToDetailOnBack = cast.contentType.equals("series", ignoreCase = true),
+                                returnToHomeOnBack = true,
+                                startFromBeginning = cast.startFromBeginning
+                            )
+                        }
+                        navController.navigate(targetRoute)
                     }
 
                     LaunchedEffect(navController, layoutChosen, pendingDeepLink) {
@@ -1465,12 +1553,14 @@ open class MainActivity : ComponentActivity() {
         externalPlaybackTracker.raiseAutoNextOverlayOnReturn()
         super.onStart()
         startupSyncService.startPeriodicSurfacePulls()
+        tvRemoteControllerHost.onAppForeground()
     }
 
     override fun onStop() {
         externalPlaybackTracker.onExternalPlayerCoveredApp()
         super.onStop()
         startupSyncService.stopPeriodicSurfacePulls()
+        tvRemoteControllerHost.onAppBackground()
     }
 
     override fun onDestroy() {
