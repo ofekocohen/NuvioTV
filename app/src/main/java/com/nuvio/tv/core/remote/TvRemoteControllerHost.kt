@@ -87,17 +87,28 @@ class TvRemoteControllerHost internal constructor(
                 isForeground,
                 identitySource.authState,
                 identitySource.activeProfileId,
-                identitySource.profiles
-            ) { foreground, authState, activeProfileId, profiles ->
-                if (!foreground || authState !is AuthState.FullAccount || authState.userId.isBlank()) {
+                identitySource.profiles,
+                identitySource.lanPairingEnabled
+            ) { foreground, authState, activeProfileId, profiles, lanPairingEnabled ->
+                if (!foreground) {
                     null
-                } else {
+                } else if (authState is AuthState.FullAccount && authState.userId.isNotBlank()) {
                     val profileName = profiles.firstOrNull { it.id == activeProfileId }?.name.orEmpty()
                     ActiveTvIdentity(
                         userId = authState.userId,
                         profileId = activeProfileId,
-                        profileName = profileName
+                        profileName = profileName,
+                        lanPairingAllowed = lanPairingEnabled
                     )
+                } else if (lanPairingEnabled) {
+                    ActiveTvIdentity(
+                        userId = null,
+                        profileId = activeProfileId,
+                        profileName = "",
+                        lanPairingAllowed = true
+                    )
+                } else {
+                    null
                 }
             }
                 .distinctUntilChanged()
@@ -146,7 +157,7 @@ class TvRemoteControllerHost internal constructor(
         }
     }
 
-    private fun activateProfileFromRemote(userId: String, requestedProfileId: Int?): Int {
+    private fun activateProfileFromRemote(userId: String?, requestedProfileId: Int?): Int {
         val availableProfiles = identitySource.profiles.value
         val targetProfileId = requestedProfileId
             ?.takeIf { id -> availableProfiles.any { it.id == id } }
@@ -250,7 +261,8 @@ class TvRemoteControllerHost internal constructor(
                     appVersion = deviceMetadataProvider.appVersion(),
                     accountHash = identity.accountHash,
                     profileId = identity.profileId,
-                    profileName = identity.profileName
+                    profileName = identity.profileName,
+                    lanPairingAllowed = identity.lanPairingAllowed
                 )
             )
         }
@@ -269,6 +281,11 @@ class TvRemoteControllerHost internal constructor(
             onSessionsChanged = { clients ->
                 _connectedClients.value = clients
                 logInfo("Paired remote clients updated count=${clients.size}")
+            },
+            onClientPaired = { client ->
+                if (client.authMode == TvRemoteAuthMode.LAN) {
+                    toastNotifier.showToast("Connected to ${client.clientName}")
+                }
             }
         )
         if (started == null) {
@@ -580,6 +597,16 @@ class TvRemoteControllerHost internal constructor(
         command: TvRemoteCommand.ActivateProfile,
         now: Long
     ): TvRemoteCommandResponse {
+        if (client.authMode != TvRemoteAuthMode.ACCOUNT) {
+            return TvRemoteCommandResponse(
+                ok = false,
+                commandId = request.commandId,
+                type = command.wireType,
+                error = TvRemoteProtocol.ERROR_PROFILE_SWITCH_REQUIRES_ACCOUNT,
+                tvTimestampMs = now,
+                state = snapshotCurrentPlaybackState()
+            )
+        }
         val requestedProfileId = command.profileId ?: client.profileId
         val targetProfileId = activateProfileFromRemote(client.userId, requestedProfileId)
         val profileName = identitySource.profiles.value.firstOrNull { it.id == targetProfileId }?.name.orEmpty()
@@ -632,6 +659,16 @@ class TvRemoteControllerHost internal constructor(
         }
 
         if (isProfileSelectionActive.value) {
+            if (client.authMode != TvRemoteAuthMode.ACCOUNT) {
+                return TvRemoteCommandResponse(
+                    ok = false,
+                    commandId = request.commandId,
+                    type = command.wireType,
+                    error = TvRemoteProtocol.ERROR_PROFILE_SWITCH_REQUIRES_ACCOUNT,
+                    tvTimestampMs = now,
+                    state = snapshotCurrentPlaybackState()
+                )
+            }
             val targetProfileId = activateProfileFromRemote(
                 userId = client.userId,
                 requestedProfileId = castRequest.profileId ?: client.profileId

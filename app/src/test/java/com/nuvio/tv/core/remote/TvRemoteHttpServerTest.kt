@@ -503,6 +503,102 @@ class TvRemoteHttpServerTest {
         }
     }
 
+    @Test
+    fun openLanPairingSupportsGuestTvAndCrossAccountWhileEnforcingDisableToggleAndLegacyCompat() {
+        val tvDeviceId = "nuvio-tv-guest-lan"
+        val pairedEvents = mutableListOf<PairedRemoteClient>()
+        val commandClients = mutableListOf<Pair<String, TvRemoteAuthMode>>()
+
+        withServer(
+            deviceId = tvDeviceId,
+            onCommand = { client, req ->
+                commandClients += client.clientId to client.authMode
+                TvRemoteCommandResponse(ok = true, commandId = req.commandId, type = req.command.wireType, message = "ok")
+            },
+            onClientPaired = { pairedEvents += it }
+        ) { server, baseUrl ->
+            // 1. Guest (signed-out) TV with open LAN pairing enabled
+            server.updateIdentity(ActiveTvIdentity(userId = null, profileId = 1, profileName = "", lanPairingAllowed = true))
+
+            val (infoCode, infoBody) = httpRequest("GET", "$baseUrl/remote/info")
+            assertEquals(200, infoCode)
+            val guestInfo = TvRemoteProtocol.json.decodeFromString<TvRemoteDeviceInfo>(infoBody)
+            assertFalse(guestInfo.isSignedIn)
+            assertTrue(guestInfo.lanPairingAllowed)
+            assertEquals("", guestInfo.accountHash)
+
+            // Account-mode pairing against a signed-out TV is rejected with 403 tv_not_signed_in
+            val (acctCode, acctBody) = pairRequest(baseUrl, "user-1", tvDeviceId, "phone-acct", 1)
+            assertEquals(403, acctCode)
+            assertTrue(acctBody.contains("tv_not_signed_in"))
+
+            // LAN-mode pairing succeeds without nonce/proof and fires onClientPaired
+            val lanPairReq = TvRemotePairRequest(
+                clientId = "phone-guest-1",
+                clientName = "Guest Phone",
+                platform = "android",
+                authMode = TvRemoteAuthMode.LAN
+            )
+            val (lanCode, lanBody) = httpRequest(
+                "POST",
+                "$baseUrl/remote/pair",
+                body = TvRemoteProtocol.json.encodeToString(lanPairReq)
+            )
+            assertEquals(200, lanCode)
+            val lanResp = TvRemoteProtocol.json.decodeFromString<TvRemotePairResponse>(lanBody)
+            assertTrue(lanResp.ok)
+            assertEquals(TvRemoteAuthMode.LAN, lanResp.authMode)
+            assertFalse(lanResp.tv?.isSignedIn ?: true)
+            assertEquals(1, pairedEvents.size)
+            assertEquals(TvRemoteAuthMode.LAN, pairedEvents.single().authMode)
+
+            val guestToken = requireNotNull(lanResp.sessionToken)
+            val pingBody = TvRemoteProtocol.json.encodeToString(
+                TvRemoteCommandRequest(commandId = "cmd-lan-1", command = TvRemoteCommand.Ping)
+            )
+            assertEquals(
+                200,
+                httpRequest("POST", "$baseUrl/remote/command", mapOf(TvRemoteProtocol.TOKEN_HEADER to guestToken), body = pingBody).first
+            )
+            assertEquals(listOf("phone-guest-1" to TvRemoteAuthMode.LAN), commandClients)
+
+            // 2. Signed-in TV supports BOTH legacy account-mode clients (omitting authMode) and LAN clients
+            val userId = "user-owner-1"
+            server.updateIdentity(ActiveTvIdentity(userId = userId, profileId = 1, profileName = "Owner", lanPairingAllowed = true))
+            // Previous guest session from signed-out identity was invalidated on sign-in
+            assertEquals(401, httpRequest("GET", "$baseUrl/remote/state", mapOf(TvRemoteProtocol.TOKEN_HEADER to guestToken)).first)
+
+            val ownerToken = requireNotNull(
+                TvRemoteProtocol.json.decodeFromString<TvRemotePairResponse>(
+                    pairRequest(baseUrl, userId, tvDeviceId, "phone-owner", 1).second
+                ).sessionToken
+            )
+            val crossAccountLanToken = requireNotNull(
+                TvRemoteProtocol.json.decodeFromString<TvRemotePairResponse>(
+                    httpRequest(
+                        "POST",
+                        "$baseUrl/remote/pair",
+                        body = TvRemoteProtocol.json.encodeToString(lanPairReq.copy(clientId = "phone-friend"))
+                    ).second
+                ).sessionToken
+            )
+            assertEquals(2, server.activeSessions().size)
+
+            // 3. Disabling LAN pairing invalidates only LAN sessions while preserving owner's ACCOUNT session
+            server.updateIdentity(ActiveTvIdentity(userId = userId, profileId = 1, profileName = "Owner", lanPairingAllowed = false))
+            assertEquals(200, httpRequest("GET", "$baseUrl/remote/state", mapOf(TvRemoteProtocol.TOKEN_HEADER to ownerToken)).first)
+            assertEquals(401, httpRequest("GET", "$baseUrl/remote/state", mapOf(TvRemoteProtocol.TOKEN_HEADER to crossAccountLanToken)).first)
+
+            val (disabledCode, disabledBody) = httpRequest(
+                "POST",
+                "$baseUrl/remote/pair",
+                body = TvRemoteProtocol.json.encodeToString(lanPairReq.copy(clientId = "phone-new-guest"))
+            )
+            assertEquals(403, disabledCode)
+            assertTrue(disabledBody.contains(TvRemoteProtocol.ERROR_LAN_PAIRING_DISABLED))
+        }
+    }
+
     private fun withServer(
         deviceId: String,
         stateProvider: () -> TvRemotePlaybackState = { TvRemotePlaybackState() },
@@ -510,6 +606,7 @@ class TvRemoteHttpServerTest {
             TvRemoteCommandResponse(ok = true, commandId = req.commandId, type = req.command.wireType)
         },
         onSessionsChanged: (List<PairedRemoteClient>) -> Unit = {},
+        onClientPaired: (PairedRemoteClient) -> Unit = {},
         block: (TvRemoteHttpServer, String) -> Unit
     ) {
         val server = TvRemoteHttpServer(
@@ -519,6 +616,7 @@ class TvRemoteHttpServerTest {
             stateProvider = stateProvider,
             onCommand = onCommand,
             onSessionsChanged = onSessionsChanged,
+            onClientPaired = onClientPaired,
             port = 0
         )
         server.start(5_000, false)

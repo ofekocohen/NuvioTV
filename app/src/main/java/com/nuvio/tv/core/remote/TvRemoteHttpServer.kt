@@ -18,6 +18,7 @@ class NanoHttpdTvRemoteServerFactory @Inject constructor() : TvRemoteServerFacto
         stateProvider: () -> TvRemotePlaybackState,
         onCommand: (PairedRemoteClient, TvRemoteCommandRequest) -> TvRemoteCommandResponse,
         onSessionsChanged: (List<PairedRemoteClient>) -> Unit,
+        onClientPaired: (PairedRemoteClient) -> Unit,
         preferredPort: Int,
         maxPreferredAttempts: Int
     ): TvRemoteServer? = TvRemoteHttpServer.startOnAvailablePort(
@@ -27,6 +28,7 @@ class NanoHttpdTvRemoteServerFactory @Inject constructor() : TvRemoteServerFacto
         stateProvider = stateProvider,
         onCommand = onCommand,
         onSessionsChanged = onSessionsChanged,
+        onClientPaired = onClientPaired,
         preferredPort = preferredPort,
         maxPreferredAttempts = maxPreferredAttempts
     )
@@ -39,6 +41,7 @@ internal class TvRemoteHttpServer(
     private val stateProvider: () -> TvRemotePlaybackState,
     private val onCommand: (PairedRemoteClient, TvRemoteCommandRequest) -> TvRemoteCommandResponse,
     private val onSessionsChanged: (List<PairedRemoteClient>) -> Unit = {},
+    private val onClientPaired: (PairedRemoteClient) -> Unit = {},
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     port: Int = TvRemoteProtocol.DEFAULT_PREFERRED_PORT
 ) : NanoHTTPD(port), TvRemoteServer {
@@ -52,10 +55,13 @@ internal class TvRemoteHttpServer(
     private val activeIdentityRef = AtomicReference<ActiveTvIdentity?>(null)
     private val sessionsByToken = ConcurrentHashMap<String, PairedRemoteClient>()
 
-    override fun migrateSessionsToProfile(userId: String, profileId: Int) {
+    override fun migrateSessionsToProfile(userId: String?, profileId: Int) {
         var changed = false
         sessionsByToken.replaceAll { _, client ->
-            if (client.userId == userId && client.profileId != profileId) {
+            if (client.authMode == TvRemoteAuthMode.ACCOUNT &&
+                client.userId == userId &&
+                client.profileId != profileId
+            ) {
                 changed = true
                 client.copy(profileId = profileId)
             } else {
@@ -78,7 +84,9 @@ internal class TvRemoteHttpServer(
             return
         }
         val removedAny = sessionsByToken.entries.removeIf { (_, client) ->
-            client.userId != identity.userId || client.profileId != identity.profileId
+            client.userId != identity.userId ||
+                client.profileId != identity.profileId ||
+                (client.authMode == TvRemoteAuthMode.LAN && !identity.lanPairingAllowed)
         }
         if (removedAny) {
             notifySessionsChanged()
@@ -151,7 +159,7 @@ internal class TvRemoteHttpServer(
             )
         }
 
-        if (request.clientId.isBlank() || request.nonce.isBlank() || request.proof.isBlank()) {
+        if (request.clientId.isBlank()) {
             return jsonResponse(
                 Response.Status.BAD_REQUEST,
                 TvRemoteProtocol.json.encodeToString(
@@ -160,29 +168,69 @@ internal class TvRemoteHttpServer(
             )
         }
 
-        if (request.profileId != identity.profileId) {
-            return jsonResponse(
-                Response.Status.FORBIDDEN,
-                TvRemoteProtocol.json.encodeToString(
-                    TvRemotePairResponse(ok = false, error = "profile_mismatch")
+        val resolvedAuthMode = when (request.authMode) {
+            TvRemoteAuthMode.ACCOUNT -> {
+                if (request.nonce.isBlank() || request.proof.isBlank()) {
+                    return jsonResponse(
+                        Response.Status.BAD_REQUEST,
+                        TvRemoteProtocol.json.encodeToString(
+                            TvRemotePairResponse(ok = false, error = "missing_fields")
+                        )
+                    )
+                }
+                val signedInUserId = identity.userId?.takeIf { it.isNotBlank() }
+                    ?: return jsonResponse(
+                        Response.Status.FORBIDDEN,
+                        TvRemoteProtocol.json.encodeToString(
+                            TvRemotePairResponse(ok = false, error = "tv_not_signed_in")
+                        )
+                    )
+                if (request.profileId != identity.profileId) {
+                    return jsonResponse(
+                        Response.Status.FORBIDDEN,
+                        TvRemoteProtocol.json.encodeToString(
+                            TvRemotePairResponse(ok = false, error = "profile_mismatch")
+                        )
+                    )
+                }
+                val expectedProof = TvRemoteProtocol.pairingProof(
+                    userId = signedInUserId,
+                    profileId = identity.profileId,
+                    tvDeviceId = deviceId,
+                    clientId = request.clientId,
+                    nonce = request.nonce
                 )
-            )
-        }
+                if (!TvRemoteProtocol.constantTimeEquals(expectedProof, request.proof.trim().lowercase())) {
+                    return jsonResponse(
+                        Response.Status.FORBIDDEN,
+                        TvRemoteProtocol.json.encodeToString(
+                            TvRemotePairResponse(ok = false, error = "identity_mismatch")
+                        )
+                    )
+                }
+                TvRemoteAuthMode.ACCOUNT
+            }
 
-        val expectedProof = TvRemoteProtocol.pairingProof(
-            userId = identity.userId,
-            profileId = identity.profileId,
-            tvDeviceId = deviceId,
-            clientId = request.clientId,
-            nonce = request.nonce
-        )
-        if (!TvRemoteProtocol.constantTimeEquals(expectedProof, request.proof.trim().lowercase())) {
-            return jsonResponse(
-                Response.Status.FORBIDDEN,
-                TvRemoteProtocol.json.encodeToString(
-                    TvRemotePairResponse(ok = false, error = "identity_mismatch")
+            TvRemoteAuthMode.LAN -> {
+                if (!identity.lanPairingAllowed) {
+                    return jsonResponse(
+                        Response.Status.FORBIDDEN,
+                        TvRemoteProtocol.json.encodeToString(
+                            TvRemotePairResponse(ok = false, error = TvRemoteProtocol.ERROR_LAN_PAIRING_DISABLED)
+                        )
+                    )
+                }
+                TvRemoteAuthMode.LAN
+            }
+
+            TvRemoteAuthMode.UNKNOWN -> {
+                return jsonResponse(
+                    Response.Status.BAD_REQUEST,
+                    TvRemoteProtocol.json.encodeToString(
+                        TvRemotePairResponse(ok = false, error = "unsupported_auth_mode")
+                    )
                 )
-            )
+            }
         }
 
         val now = clockMs()
@@ -194,6 +242,7 @@ internal class TvRemoteHttpServer(
             sessionToken = token,
             userId = identity.userId,
             profileId = identity.profileId,
+            authMode = resolvedAuthMode,
             pairedAtMs = now,
             lastSeenAtMs = now
         )
@@ -202,6 +251,7 @@ internal class TvRemoteHttpServer(
         sessionsByToken.entries.removeIf { it.value.clientId == client.clientId }
         sessionsByToken[token] = client
         notifySessionsChanged()
+        onClientPaired(client)
 
         return jsonResponse(
             Response.Status.OK,
@@ -209,6 +259,7 @@ internal class TvRemoteHttpServer(
                 TvRemotePairResponse(
                     ok = true,
                     sessionToken = token,
+                    authMode = resolvedAuthMode,
                     tv = buildDeviceInfo(identity),
                     state = stateProvider()
                 )
@@ -317,7 +368,10 @@ internal class TvRemoteHttpServer(
         val identity = activeIdentityRef.get() ?: return null
         val token = extractToken(session) ?: return null
         val existing = sessionsByToken[token] ?: return null
-        if (existing.userId != identity.userId || existing.profileId != identity.profileId) {
+        if (existing.userId != identity.userId ||
+            existing.profileId != identity.profileId ||
+            (existing.authMode == TvRemoteAuthMode.LAN && !identity.lanPairingAllowed)
+        ) {
             sessionsByToken.remove(token)
             notifySessionsChanged()
             return null
@@ -355,7 +409,9 @@ internal class TvRemoteHttpServer(
             appVersion = appVersion,
             accountHash = identity.accountHash,
             profileId = identity.profileId,
-            profileName = identity.profileName
+            profileName = identity.profileName,
+            isSignedIn = identity.isSignedIn,
+            lanPairingAllowed = identity.lanPairingAllowed
         )
 
     private fun jsonResponse(status: Response.IStatus, body: String): Response =
@@ -378,6 +434,7 @@ internal class TvRemoteHttpServer(
             stateProvider: () -> TvRemotePlaybackState,
             onCommand: (PairedRemoteClient, TvRemoteCommandRequest) -> TvRemoteCommandResponse,
             onSessionsChanged: (List<PairedRemoteClient>) -> Unit = {},
+            onClientPaired: (PairedRemoteClient) -> Unit = {},
             preferredPort: Int = TvRemoteProtocol.DEFAULT_PREFERRED_PORT,
             maxPreferredAttempts: Int = 5
         ): TvRemoteHttpServer? {
@@ -390,6 +447,7 @@ internal class TvRemoteHttpServer(
                     stateProvider = stateProvider,
                     onCommand = onCommand,
                     onSessionsChanged = onSessionsChanged,
+                    onClientPaired = onClientPaired,
                     port = port
                 )
                 try {

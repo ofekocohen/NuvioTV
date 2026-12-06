@@ -58,10 +58,12 @@ class TvRemoteMdnsAdvertiser @Inject constructor(
                     TvRemoteProtocol.TXT_DEVICE_NAME,
                     TvRemoteProtocol.sanitizeTxtValue(advertisement.deviceName, 40)
                 )
-                setAttribute(
-                    TvRemoteProtocol.TXT_USER_HASH,
-                    TvRemoteProtocol.sanitizeTxtValue(advertisement.accountHash, 32)
-                )
+                if (advertisement.accountHash.isNotBlank()) {
+                    setAttribute(
+                        TvRemoteProtocol.TXT_USER_HASH,
+                        TvRemoteProtocol.sanitizeTxtValue(advertisement.accountHash, 32)
+                    )
+                }
                 setAttribute(TvRemoteProtocol.TXT_PROFILE_ID, advertisement.profileId.toString())
                 setAttribute(
                     TvRemoteProtocol.TXT_PROFILE_NAME,
@@ -70,6 +72,10 @@ class TvRemoteMdnsAdvertiser @Inject constructor(
                 setAttribute(
                     TvRemoteProtocol.TXT_APP_VERSION,
                     TvRemoteProtocol.sanitizeTxtValue(advertisement.appVersion, 24)
+                )
+                setAttribute(
+                    TvRemoteProtocol.TXT_LAN_PAIRING,
+                    if (advertisement.lanPairingAllowed) "1" else "0"
                 )
             }
 
