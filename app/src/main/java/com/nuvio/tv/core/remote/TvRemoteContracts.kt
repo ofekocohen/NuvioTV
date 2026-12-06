@@ -7,6 +7,7 @@ import com.nuvio.tv.domain.model.Video
 import com.nuvio.tv.ui.screens.player.PlayerEvent
 import com.nuvio.tv.ui.screens.player.PlayerViewModel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 data class TvRemoteAdvertisement(
@@ -16,7 +17,8 @@ data class TvRemoteAdvertisement(
     val appVersion: String,
     val accountHash: String,
     val profileId: Int,
-    val profileName: String
+    val profileName: String,
+    val lanPairingAllowed: Boolean = true
 )
 
 interface TvRemoteAdvertiser {
@@ -28,7 +30,7 @@ interface TvRemoteServer {
     val boundPort: Int
     val isRunning: Boolean
     fun updateIdentity(identity: ActiveTvIdentity?)
-    fun migrateSessionsToProfile(userId: String, profileId: Int)
+    fun migrateSessionsToProfile(userId: String?, profileId: Int)
     fun clearSessions()
     fun activeSessions(): List<PairedRemoteClient>
     fun stop()
@@ -42,6 +44,7 @@ interface TvRemoteServerFactory {
         stateProvider: () -> TvRemotePlaybackState,
         onCommand: (PairedRemoteClient, TvRemoteCommandRequest) -> TvRemoteCommandResponse,
         onSessionsChanged: (List<PairedRemoteClient>) -> Unit = {},
+        onClientPaired: (PairedRemoteClient) -> Unit = {},
         preferredPort: Int = TvRemoteProtocol.DEFAULT_PREFERRED_PORT,
         maxPreferredAttempts: Int = 5
     ): TvRemoteServer?
@@ -51,7 +54,13 @@ interface TvRemoteIdentitySource {
     val authState: StateFlow<AuthState>
     val activeProfileId: StateFlow<Int>
     val profiles: StateFlow<List<UserProfile>>
+    val lanPairingEnabled: StateFlow<Boolean>
+        get() = DEFAULT_LAN_PAIRING_ENABLED
     suspend fun setActiveProfile(profileId: Int)
+
+    companion object {
+        private val DEFAULT_LAN_PAIRING_ENABLED = MutableStateFlow(true)
+    }
 }
 
 interface TvRemoteDeviceMetadataProvider {

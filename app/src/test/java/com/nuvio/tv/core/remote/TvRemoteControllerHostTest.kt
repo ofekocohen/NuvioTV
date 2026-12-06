@@ -43,26 +43,36 @@ class TvRemoteControllerHostTest {
         assertEquals(0, env.serverFactory.startCount)
         assertTrue(env.advertiser.advertisements.isEmpty())
 
-        // Foregrounded while still signed out -> still does not start
+        // Foregrounded while signed out with LAN casting enabled -> starts server in guest LAN mode
         env.host.onAppForeground()
-        advanceUntilIdle()
-        assertEquals(0, env.serverFactory.startCount)
-
-        // Full account sign-in -> starts server and advertises hashed account (never raw userId)
-        env.identitySource.authStateFlow.value = AuthState.FullAccount("user-secret-99", "ofek@example.com")
         advanceUntilIdle()
         assertEquals(1, env.serverFactory.startCount)
         assertEquals(1, env.advertiser.advertisements.size)
-        val firstAd = env.advertiser.advertisements.last()
-        assertEquals(TvRemoteProtocol.accountHash("user-secret-99"), firstAd.accountHash)
-        assertEquals(1, firstAd.profileId)
-        assertEquals("Ofek", firstAd.profileName)
+        val guestAd = env.advertiser.advertisements.last()
+        assertEquals("", guestAd.accountHash)
+        assertTrue(guestAd.lanPairingAllowed)
+
+        // Disabling LAN casting while signed out stops server and advertiser cleanly
+        env.identitySource.lanPairingEnabledFlow.value = false
+        advanceUntilIdle()
+        assertTrue(env.serverFactory.lastServer?.stopped == true)
+
+        // Re-enabling LAN casting + Full account sign-in -> advertises hashed account (never raw userId)
+        env.identitySource.lanPairingEnabledFlow.value = true
+        env.identitySource.authStateFlow.value = AuthState.FullAccount("user-secret-99", "ofek@example.com")
+        advanceUntilIdle()
+        assertEquals(2, env.serverFactory.startCount)
+        val signedInAd = env.advertiser.advertisements.last()
+        assertEquals(TvRemoteProtocol.accountHash("user-secret-99"), signedInAd.accountHash)
+        assertEquals(1, signedInAd.profileId)
+        assertEquals("Ofek", signedInAd.profileName)
 
         // Switching profile re-advertises and updates server identity without restarting server
+        val adsBeforeProfileSwitch = env.advertiser.advertisements.size
         env.identitySource.activeProfileIdFlow.value = 2
         advanceUntilIdle()
-        assertEquals(1, env.serverFactory.startCount)
-        assertEquals(2, env.advertiser.advertisements.size)
+        assertEquals(2, env.serverFactory.startCount)
+        assertEquals(adsBeforeProfileSwitch + 1, env.advertiser.advertisements.size)
         assertEquals(2, env.advertiser.advertisements.last().profileId)
         assertEquals("Kids", env.advertiser.advertisements.last().profileName)
         assertEquals(2, env.serverFactory.lastServer?.lastIdentity?.profileId)
@@ -74,6 +84,54 @@ class TvRemoteControllerHostTest {
         assertEquals(stopsBeforeBackground + 1, env.advertiser.stopCount)
         assertTrue(env.serverFactory.lastServer?.stopped == true)
         assertTrue(env.host.connectedClients.value.isEmpty())
+    }
+
+    @Test
+    fun guestLanClientCannotBypassProfileSelectionOrSwitchProfilesAndTriggersConnectToast() = runTest {
+        val env = createHostEnv(this)
+        env.host.onAppForeground()
+        advanceUntilIdle()
+
+        val guestClient = sampleClient(userId = null, profileId = 1, authMode = TvRemoteAuthMode.LAN)
+
+        // Option A connect toast fires when a LAN guest client pairs
+        env.serverFactory.lastOnClientPaired?.invoke(guestClient)
+        assertTrue(env.toastNotifier.messages.any { it == "Connected to Pixel" })
+
+        // Guest LAN client cannot switch TV profiles
+        val activateResp = env.host.handleRemoteCommand(
+            guestClient,
+            TvRemoteCommandRequest("g-act", TvRemoteCommand.ActivateProfile(profileId = 2))
+        )
+        assertFalse(activateResp.ok)
+        assertEquals(TvRemoteProtocol.ERROR_PROFILE_SWITCH_REQUIRES_ACCOUNT, activateResp.error)
+        assertNull(env.host.pendingProfileSelection.value)
+
+        // Guest LAN client cannot bypass TV profile selection via cast_media (protects PIN-locked profiles)
+        env.host.setProfileSelectionActive(true)
+        val castRequest = TvRemoteCastRequest(
+            contentId = "tt0133093",
+            contentType = "movie",
+            videoId = "tt0133093",
+            title = "The Matrix",
+            streamUrl = "https://cdn.example/matrix.mkv"
+        )
+        val blockedCast = env.host.handleRemoteCommand(
+            guestClient,
+            TvRemoteCommandRequest("g-cast-blocked", TvRemoteCommand.CastMedia(media = castRequest))
+        )
+        assertFalse(blockedCast.ok)
+        assertEquals(TvRemoteProtocol.ERROR_PROFILE_SWITCH_REQUIRES_ACCOUNT, blockedCast.error)
+        assertNull(env.host.pendingCastRequest.value)
+
+        // Once TV leaves profile selection, guest LAN client can cast direct stream URLs normally
+        env.host.setProfileSelectionActive(false)
+        val allowedCast = env.host.handleRemoteCommand(
+            guestClient,
+            TvRemoteCommandRequest("g-cast-ok", TvRemoteCommand.CastMedia(media = castRequest))
+        )
+        assertTrue(allowedCast.ok)
+        assertEquals("The Matrix", env.host.pendingCastRequest.value?.title)
     }
 
     @Test
@@ -573,23 +631,30 @@ class TvRemoteControllerHostTest {
         return HostEnv(host, identitySource, advertiser, serverFactory, toastNotifier)
     }
 
-    private fun sampleClient(userId: String = "user-1", profileId: Int = 1) = PairedRemoteClient(
+    private fun sampleClient(
+        userId: String? = "user-1",
+        profileId: Int = 1,
+        authMode: TvRemoteAuthMode = TvRemoteAuthMode.ACCOUNT
+    ) = PairedRemoteClient(
         clientId = "phone-1",
         clientName = "Pixel",
         platform = "android",
         sessionToken = "tok-1",
         userId = userId,
         profileId = profileId,
+        authMode = authMode,
         pairedAtMs = 1L,
         lastSeenAtMs = 1L
     )
 
     private class FakeIdentitySource(
         initialAuth: AuthState = AuthState.SignedOut,
-        initialProfileId: Int = 1
+        initialProfileId: Int = 1,
+        initialLanPairingEnabled: Boolean = true
     ) : TvRemoteIdentitySource {
         val authStateFlow = MutableStateFlow(initialAuth)
         val activeProfileIdFlow = MutableStateFlow(initialProfileId)
+        val lanPairingEnabledFlow = MutableStateFlow(initialLanPairingEnabled)
         val profilesFlow = MutableStateFlow(
             listOf(
                 UserProfile(id = 1, name = "Ofek", avatarColorHex = "#FFFFFF"),
@@ -600,6 +665,7 @@ class TvRemoteControllerHostTest {
         override val authState: StateFlow<AuthState> = authStateFlow.asStateFlow()
         override val activeProfileId: StateFlow<Int> = activeProfileIdFlow.asStateFlow()
         override val profiles: StateFlow<List<UserProfile>> = profilesFlow.asStateFlow()
+        override val lanPairingEnabled: StateFlow<Boolean> = lanPairingEnabledFlow.asStateFlow()
 
         override suspend fun setActiveProfile(profileId: Int) {
             activeProfileIdFlow.value = profileId
@@ -640,14 +706,14 @@ class TvRemoteControllerHostTest {
         override var isRunning: Boolean = true
         var stopped: Boolean = false
         var lastIdentity: ActiveTvIdentity? = null
-        var lastMigratedProfile: Pair<String, Int>? = null
+        var lastMigratedProfile: Pair<String?, Int>? = null
         private val sessions = mutableListOf<PairedRemoteClient>()
 
         override fun updateIdentity(identity: ActiveTvIdentity?) {
             lastIdentity = identity
         }
 
-        override fun migrateSessionsToProfile(userId: String, profileId: Int) {
+        override fun migrateSessionsToProfile(userId: String?, profileId: Int) {
             lastMigratedProfile = userId to profileId
         }
 
@@ -666,6 +732,7 @@ class TvRemoteControllerHostTest {
     private class FakeServerFactory(private val failStart: Boolean = false) : TvRemoteServerFactory {
         var startCount = 0
         var lastServer: FakeServer? = null
+        var lastOnClientPaired: ((PairedRemoteClient) -> Unit)? = null
 
         override fun startOnAvailablePort(
             deviceId: String,
@@ -674,10 +741,12 @@ class TvRemoteControllerHostTest {
             stateProvider: () -> TvRemotePlaybackState,
             onCommand: (PairedRemoteClient, TvRemoteCommandRequest) -> TvRemoteCommandResponse,
             onSessionsChanged: (List<PairedRemoteClient>) -> Unit,
+            onClientPaired: (PairedRemoteClient) -> Unit,
             preferredPort: Int,
             maxPreferredAttempts: Int
         ): TvRemoteServer? {
             startCount += 1
+            lastOnClientPaired = onClientPaired
             if (failStart) return null
             return FakeServer().also { lastServer = it }
         }
