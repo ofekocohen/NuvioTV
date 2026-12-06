@@ -12,6 +12,7 @@ import com.nuvio.tv.core.cloud.CloudLibraryPlaybackSessionStore
 import com.nuvio.tv.core.cloud.CloudLibraryPlaybackProgressStore
 import com.nuvio.tv.core.cloud.CloudLibraryRepository
 import com.nuvio.tv.core.party.PartyMedia
+import com.nuvio.tv.core.remote.TvRemoteController
 import com.nuvio.tv.core.plugin.PluginManager
 import com.nuvio.tv.core.player.StreamAutoPlayPolicy
 import com.nuvio.tv.core.tracking.TrackingScrobbleCoordinator
@@ -104,6 +105,7 @@ class PlayerViewModel @Inject constructor(
     private val serverStreams: com.nuvio.tv.data.mediaserver.ServerStreams,
     private val usenetSourceSettings: com.nuvio.tv.core.usenet.UsenetSourceSettings,
     partyRepository: com.nuvio.tv.core.party.PartyRepository,
+    private val tvRemoteControllerHost: TvRemoteController,
     profileManager: com.nuvio.tv.core.profile.ProfileManager,
     savedStateHandle: SavedStateHandle
 ) : ViewModel() {
@@ -163,6 +165,7 @@ class PlayerViewModel @Inject constructor(
 
     init {
         controller.bindParty()
+        tvRemoteControllerHost.attachPlayer(this)
     }
 
     val party: com.nuvio.tv.core.party.PartyRepository
@@ -317,6 +320,7 @@ class PlayerViewModel @Inject constructor(
     }
 
     override fun onCleared() {
+        tvRemoteControllerHost.detachPlayer(this)
         postPlayRecommendationController.stop()
         controller.onCleared()
         // Allow the trailer player to be re-created when returning to home screen.
