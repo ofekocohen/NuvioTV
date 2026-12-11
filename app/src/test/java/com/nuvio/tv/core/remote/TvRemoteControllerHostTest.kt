@@ -518,6 +518,65 @@ class TvRemoteControllerHostTest {
     }
 
     @Test
+    fun remoteCannotActivateOrCastIntoPinLockedProfile() = runTest {
+        val env = createHostEnv(this)
+        env.identitySource.authStateFlow.value = AuthState.FullAccount("user-pin", "p@d.com")
+        env.identitySource.profilePinEnabledFlow.value = mapOf(2 to true)
+        env.host.onAppForeground()
+        advanceUntilIdle()
+        val client = sampleClient(userId = "user-pin", profileId = 1)
+
+        // Switching from the active profile to a locked one is refused.
+        val activateLocked = env.host.handleRemoteCommand(
+            client,
+            TvRemoteCommandRequest("p1", TvRemoteCommand.ActivateProfile(profileId = 2))
+        )
+        assertFalse(activateLocked.ok)
+        assertEquals(TvRemoteProtocol.ERROR_PROFILE_LOCKED, activateLocked.error)
+        assertEquals(1, env.identitySource.activeProfileId.value)
+        assertNull(env.host.pendingProfileSelection.value)
+
+        // Casting through the profile picker into a locked profile is refused too.
+        env.host.setProfileSelectionActive(true)
+        val castLocked = env.host.handleRemoteCommand(
+            client,
+            TvRemoteCommandRequest(
+                "p2",
+                TvRemoteCommand.CastMedia(
+                    TvRemoteCastRequest(
+                        contentId = "tt1",
+                        contentType = "movie",
+                        videoId = "tt1",
+                        title = "Locked",
+                        profileId = 2
+                    )
+                )
+            )
+        )
+        assertFalse(castLocked.ok)
+        assertEquals(TvRemoteProtocol.ERROR_PROFILE_LOCKED, castLocked.error)
+        assertNull(env.host.pendingCastRequest.value)
+        assertEquals(1, env.identitySource.activeProfileId.value)
+
+        // When the active profile itself is locked, the picker (PIN entry) cannot be dismissed remotely.
+        env.identitySource.profilePinEnabledFlow.value = mapOf(1 to true)
+        val activateActiveLocked = env.host.handleRemoteCommand(
+            client,
+            TvRemoteCommandRequest("p3", TvRemoteCommand.ActivateProfile(profileId = 1))
+        )
+        assertEquals(TvRemoteProtocol.ERROR_PROFILE_LOCKED, activateActiveLocked.error)
+        assertEquals(TvRemoteScreen.PROFILE_SELECTION, env.host.playbackState.value.screen)
+
+        // Once the TV has left the picker, re-activating the already unlocked active profile is fine.
+        env.host.setProfileSelectionActive(false)
+        val activateUnlocked = env.host.handleRemoteCommand(
+            client,
+            TvRemoteCommandRequest("p4", TvRemoteCommand.ActivateProfile(profileId = 1))
+        )
+        assertTrue(activateUnlocked.ok)
+    }
+
+    @Test
     fun liveIntegrationWithRealHttpServerAndMultipleLinkedClients() {
         val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val identitySource = FakeIdentitySource(
@@ -655,6 +714,7 @@ class TvRemoteControllerHostTest {
         val authStateFlow = MutableStateFlow(initialAuth)
         val activeProfileIdFlow = MutableStateFlow(initialProfileId)
         val lanPairingEnabledFlow = MutableStateFlow(initialLanPairingEnabled)
+        val profilePinEnabledFlow = MutableStateFlow<Map<Int, Boolean>>(emptyMap())
         val profilesFlow = MutableStateFlow(
             listOf(
                 UserProfile(id = 1, name = "Ofek", avatarColorHex = "#FFFFFF"),
@@ -666,6 +726,7 @@ class TvRemoteControllerHostTest {
         override val activeProfileId: StateFlow<Int> = activeProfileIdFlow.asStateFlow()
         override val profiles: StateFlow<List<UserProfile>> = profilesFlow.asStateFlow()
         override val lanPairingEnabled: StateFlow<Boolean> = lanPairingEnabledFlow.asStateFlow()
+        override val profilePinEnabled: StateFlow<Map<Int, Boolean>> = profilePinEnabledFlow.asStateFlow()
 
         override suspend fun setActiveProfile(profileId: Int) {
             activeProfileIdFlow.value = profileId

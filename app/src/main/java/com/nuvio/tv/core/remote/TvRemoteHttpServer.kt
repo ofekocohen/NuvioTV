@@ -249,6 +249,12 @@ internal class TvRemoteHttpServer(
 
         // Replace any previous session belonging to the same mobile installation.
         sessionsByToken.entries.removeIf { it.value.clientId == client.clientId }
+        // Bound the session table: with open LAN pairing any peer can pair repeatedly under fresh
+        // client ids, so evict the least recently seen sessions instead of growing without limit.
+        while (sessionsByToken.size >= MAX_PAIRED_SESSIONS) {
+            val stalest = sessionsByToken.entries.minByOrNull { it.value.lastSeenAtMs } ?: break
+            sessionsByToken.remove(stalest.key)
+        }
         sessionsByToken[token] = client
         notifySessionsChanged()
         onClientPaired(client)
@@ -426,6 +432,7 @@ internal class TvRemoteHttpServer(
 
     companion object {
         private const val JSON_MIME = "application/json; charset=utf-8"
+        internal const val MAX_PAIRED_SESSIONS = 16
 
         fun startOnAvailablePort(
             deviceId: String,

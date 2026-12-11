@@ -48,6 +48,7 @@ object TvRemoteProtocol {
     const val ERROR_MISSING_COMMAND_TYPE = "missing_command_type"
     const val ERROR_NO_ACTIVE_PLAYER = "no_active_player"
     const val ERROR_PROFILE_SWITCH_REQUIRES_ACCOUNT = "profile_switch_requires_account"
+    const val ERROR_PROFILE_LOCKED = "profile_locked"
     const val ERROR_LAN_PAIRING_DISABLED = "lan_pairing_disabled"
 
     val json = Json {

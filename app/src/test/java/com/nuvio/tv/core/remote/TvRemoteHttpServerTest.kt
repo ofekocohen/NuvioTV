@@ -599,6 +599,33 @@ class TvRemoteHttpServerTest {
         }
     }
 
+    @Test
+    fun pairedSessionTableIsBoundedUnderRepeatedOpenLanPairing() {
+        withServer(deviceId = "nuvio-tv-session-cap") { server, baseUrl ->
+            server.updateIdentity(ActiveTvIdentity(userId = null, profileId = 1, profileName = "", lanPairingAllowed = true))
+            val total = TvRemoteHttpServer.MAX_PAIRED_SESSIONS + 4
+            var lastToken: String? = null
+            repeat(total) { i ->
+                val (code, body) = httpRequest(
+                    "POST",
+                    "$baseUrl/remote/pair",
+                    body = TvRemoteProtocol.json.encodeToString(
+                        TvRemotePairRequest(
+                            clientId = "flood-$i",
+                            clientName = "Flood $i",
+                            platform = "android",
+                            authMode = TvRemoteAuthMode.LAN
+                        )
+                    )
+                )
+                assertEquals(200, code)
+                lastToken = TvRemoteProtocol.json.decodeFromString<TvRemotePairResponse>(body).sessionToken
+            }
+            assertEquals(TvRemoteHttpServer.MAX_PAIRED_SESSIONS, server.activeSessions().size)
+            assertTrue(server.activeSessions().any { it.sessionToken == lastToken })
+        }
+    }
+
     private fun withServer(
         deviceId: String,
         stateProvider: () -> TvRemotePlaybackState = { TvRemotePlaybackState() },

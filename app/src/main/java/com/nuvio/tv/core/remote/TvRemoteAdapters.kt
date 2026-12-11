@@ -10,6 +10,7 @@ import com.nuvio.tv.core.auth.AuthManager
 import com.nuvio.tv.core.auth.currentDeviceClientMetadata
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.core.sync.SyncClientIdentity
+import com.nuvio.tv.data.local.ProfileLockStateDataStore
 import com.nuvio.tv.data.local.InternalPlayerEngine
 import com.nuvio.tv.domain.model.AuthState
 import com.nuvio.tv.domain.model.Subtitle
@@ -21,9 +22,14 @@ import com.nuvio.tv.ui.screens.player.PlayerEvent
 import com.nuvio.tv.ui.screens.player.PlayerUiState
 import com.nuvio.tv.ui.screens.player.PlayerViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
@@ -35,11 +41,16 @@ private const val MAIN_DISPATCH_TIMEOUT_MS = 250L
 @Singleton
 class DefaultTvRemoteIdentitySource @Inject constructor(
     private val authManager: AuthManager,
-    private val profileManager: ProfileManager
+    private val profileManager: ProfileManager,
+    profileLockStateDataStore: ProfileLockStateDataStore
 ) : TvRemoteIdentitySource {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
     override val authState: StateFlow<AuthState> = authManager.authState
     override val activeProfileId: StateFlow<Int> = profileManager.activeProfileId
     override val profiles: StateFlow<List<UserProfile>> = profileManager.profiles
+    override val profilePinEnabled: StateFlow<Map<Int, Boolean>> =
+        profileLockStateDataStore.pinEnabled.stateIn(scope, SharingStarted.Eagerly, emptyMap())
 
     override suspend fun setActiveProfile(profileId: Int) {
         profileManager.setActiveProfile(profileId)

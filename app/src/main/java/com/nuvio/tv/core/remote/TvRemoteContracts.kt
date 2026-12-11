@@ -56,10 +56,14 @@ interface TvRemoteIdentitySource {
     val profiles: StateFlow<List<UserProfile>>
     val lanPairingEnabled: StateFlow<Boolean>
         get() = DEFAULT_LAN_PAIRING_ENABLED
+    /** Profile id -> PIN enabled. Remote clients must never bypass a profile's PIN lock. */
+    val profilePinEnabled: StateFlow<Map<Int, Boolean>>
+        get() = DEFAULT_PROFILE_PIN_ENABLED
     suspend fun setActiveProfile(profileId: Int)
 
     companion object {
         private val DEFAULT_LAN_PAIRING_ENABLED = MutableStateFlow(true)
+        private val DEFAULT_PROFILE_PIN_ENABLED = MutableStateFlow<Map<Int, Boolean>>(emptyMap())
     }
 }
 

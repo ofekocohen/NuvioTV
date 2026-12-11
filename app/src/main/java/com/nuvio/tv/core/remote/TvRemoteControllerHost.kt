@@ -157,6 +157,38 @@ class TvRemoteControllerHost internal constructor(
         }
     }
 
+    private fun resolveRemoteProfileId(requestedProfileId: Int?): Int =
+        requestedProfileId
+            ?.takeIf { id -> identitySource.profiles.value.any { it.id == id } }
+            ?: identitySource.activeProfileId.value
+
+    /**
+     * A PIN-locked profile must be unlocked on the TV itself. Remotes may neither switch to one nor
+     * dismiss the TV's profile picker (where the PIN is entered) on its behalf.
+     */
+    private fun isProfileLockedForRemote(profileId: Int): Boolean {
+        val locked = identitySource.profilePinEnabled.value[profileId] == true
+        return locked && (profileId != identitySource.activeProfileId.value || isProfileSelectionActive.value)
+    }
+
+    private fun profileLockedResponse(
+        client: PairedRemoteClient,
+        request: TvRemoteCommandRequest,
+        command: TvRemoteCommand,
+        now: Long,
+        profileId: Int
+    ): TvRemoteCommandResponse {
+        logInfo("Refusing remote activation of PIN-locked profile #$profileId from ${client.clientName}")
+        return TvRemoteCommandResponse(
+            ok = false,
+            commandId = request.commandId,
+            type = command.wireType,
+            error = TvRemoteProtocol.ERROR_PROFILE_LOCKED,
+            tvTimestampMs = now,
+            state = snapshotCurrentPlaybackState()
+        )
+    }
+
     private fun activateProfileFromRemote(userId: String?, requestedProfileId: Int?): Int {
         val availableProfiles = identitySource.profiles.value
         val targetProfileId = requestedProfileId
@@ -607,8 +639,11 @@ class TvRemoteControllerHost internal constructor(
                 state = snapshotCurrentPlaybackState()
             )
         }
-        val requestedProfileId = command.profileId ?: client.profileId
-        val targetProfileId = activateProfileFromRemote(client.userId, requestedProfileId)
+        val resolvedProfileId = resolveRemoteProfileId(command.profileId ?: client.profileId)
+        if (isProfileLockedForRemote(resolvedProfileId)) {
+            return profileLockedResponse(client, request, command, now, resolvedProfileId)
+        }
+        val targetProfileId = activateProfileFromRemote(client.userId, resolvedProfileId)
         val profileName = identitySource.profiles.value.firstOrNull { it.id == targetProfileId }?.name.orEmpty()
         logInfo("Activating profile #$targetProfileId ($profileName) from ${client.clientName}")
         if (isProfileSelectionActive.value) {
@@ -669,9 +704,13 @@ class TvRemoteControllerHost internal constructor(
                     state = snapshotCurrentPlaybackState()
                 )
             }
+            val resolvedProfileId = resolveRemoteProfileId(castRequest.profileId ?: client.profileId)
+            if (isProfileLockedForRemote(resolvedProfileId)) {
+                return profileLockedResponse(client, request, command, now, resolvedProfileId)
+            }
             val targetProfileId = activateProfileFromRemote(
                 userId = client.userId,
-                requestedProfileId = castRequest.profileId ?: client.profileId
+                requestedProfileId = resolvedProfileId
             )
             logInfo("Bypassing TV profile selection for cast from ${client.clientName} -> profile #$targetProfileId")
         }
